@@ -2,6 +2,14 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
+import base64
+import hashlib
+import io
+import os
+from pathlib import Path
+
+import streamlit.components.v1 as components
+from PIL import Image
 
 from pcoc_iris import (
     TAU,
@@ -12,6 +20,10 @@ from pcoc_iris import (
     draw_circles,
     draw_cases,
     draw_direction_indicator,
+    draw_circle_markers,
+    pcoc_levels,
+    straight_line_offsets,
+    draw_single_points,
     circle_labels,
 )
 
@@ -30,6 +42,172 @@ st.caption(
     "Compare standard Concentric Coordinates (CoC) with "
     "Paired Concentric Coordinates (PCoC) across multiple datasets."
 )
+
+# ============================================================
+# SLIDERS YOU CAN ALSO TYPE INTO
+# ============================================================
+# Each control is a slider plus a number box that share one value:
+# drag the slider or click the box and type a number.
+
+
+def decimals_for(step):
+    return max(2, int(np.ceil(-np.log10(step))) + 1)
+
+
+def set_linked(key, value):
+    """Set a linked slider/number box from code (for example Reset)."""
+    st.session_state[key] = value
+    st.session_state[f"{key}__slider"] = value
+    st.session_state[f"{key}__input"] = value
+
+
+def linked_slider(
+    label,
+    min_value,
+    max_value,
+    default,
+    step,
+    key,
+    fmt=None,
+    disabled=False,
+):
+    slider_key = f"{key}__slider"
+    input_key = f"{key}__input"
+
+    if key not in st.session_state:
+        st.session_state[key] = float(default)
+
+    if slider_key not in st.session_state:
+        st.session_state[slider_key] = st.session_state[key]
+
+    if input_key not in st.session_state:
+        st.session_state[input_key] = st.session_state[key]
+
+    def from_slider():
+        value = st.session_state[slider_key]
+        st.session_state[key] = value
+        st.session_state[input_key] = value
+
+    def from_input():
+        value = st.session_state[input_key]
+
+        if value is None:
+            return
+
+        st.session_state[key] = value
+        st.session_state[slider_key] = value
+
+    st.slider(
+        label,
+        min_value=float(min_value),
+        max_value=float(max_value),
+        step=float(step),
+        key=slider_key,
+        on_change=from_slider,
+        disabled=disabled,
+    )
+
+    st.number_input(
+        f"{label} (type a value)",
+        min_value=float(min_value),
+        max_value=float(max_value),
+        step=float(step),
+        format=fmt,
+        key=input_key,
+        on_change=from_input,
+        label_visibility="collapsed",
+        disabled=disabled,
+    )
+
+    return st.session_state[key]
+
+
+def linked_range_slider(
+    label,
+    min_value,
+    max_value,
+    step,
+    key,
+):
+    slider_key = f"{key}__slider"
+    min_key = f"{key}__min"
+    max_key = f"{key}__max"
+    fmt = f"%.{decimals_for(step)}f"
+
+    if slider_key not in st.session_state:
+        st.session_state[slider_key] = (
+            float(min_value),
+            float(max_value),
+        )
+        st.session_state[min_key] = float(min_value)
+        st.session_state[max_key] = float(max_value)
+
+    def from_slider():
+        low, high = st.session_state[slider_key]
+        st.session_state[min_key] = low
+        st.session_state[max_key] = high
+
+    def from_inputs():
+        low = st.session_state[min_key]
+        high = st.session_state[max_key]
+
+        if low is None or high is None:
+            return
+
+        low, high = min(low, high), max(low, high)
+
+        st.session_state[slider_key] = (low, high)
+        st.session_state[min_key] = low
+        st.session_state[max_key] = high
+
+    st.slider(
+        label,
+        min_value=float(min_value),
+        max_value=float(max_value),
+        step=float(step),
+        key=slider_key,
+        on_change=from_slider,
+    )
+
+    low_column, high_column = st.columns(2)
+
+    low_column.number_input(
+        "Min",
+        min_value=float(min_value),
+        max_value=float(max_value),
+        step=float(step),
+        format=fmt,
+        key=min_key,
+        on_change=from_inputs,
+    )
+
+    high_column.number_input(
+        "Max",
+        min_value=float(min_value),
+        max_value=float(max_value),
+        step=float(step),
+        format=fmt,
+        key=max_key,
+        on_change=from_inputs,
+    )
+
+    return st.session_state[slider_key]
+
+
+# ============================================================
+# CLICKABLE PICTURE (browser component)
+# ============================================================
+# The picture itself is drawn once by matplotlib (without any highlight).
+# The component shows it with an invisible clickable layer on top. Clicking a
+# line selects that record, and the gold highlight is drawn in the browser,
+# so selecting a record never redraws the picture.
+
+pcoc_picture = components.declare_component(
+    "pcoc_picture",
+    path=str(Path(__file__).parent / "pcoc_picture"),
+)
+
+PICTURE_DPI = 100
 
 # ============================================================
 # DATASET LOADERS
@@ -287,12 +465,12 @@ with st.sidebar.expander(
                 0.1,
             )
 
-        selected_min, selected_max = st.slider(
+        selected_min, selected_max = linked_range_slider(
             pretty_names[col],
-            min_value=col_min,
-            max_value=col_max,
-            value=(col_min, col_max),
-            step=float(step),
+            col_min,
+            col_max,
+            step,
+            key=f"range_{dataset_name}_{col}",
         )
 
         mask &= df[col].between(
@@ -337,6 +515,8 @@ display_mode = st.sidebar.radio(
         "Side-by-side",
         "CoC only",
         "PCoC only",
+        "Single point (3rd level)",
+        "All three levels",
     ],
 )
 
@@ -345,13 +525,16 @@ collocate = st.sidebar.checkbox(
     value=True,
 )
 
-rotation_degrees = st.sidebar.slider(
-    "Rotate coordinates",
-    min_value=0,
-    max_value=355,
-    value=0,
-    step=5,
-)
+with st.sidebar:
+    rotation_degrees = linked_slider(
+        "Rotate coordinates",
+        0,
+        360,
+        0,
+        5,
+        key="rotation_degrees",
+        fmt="%.2f",
+    )
 
 start_angle = np.deg2rad(
     rotation_degrees
@@ -362,13 +545,16 @@ reverse_direction = st.sidebar.checkbox(
     value=False,
 )
 
-span = st.sidebar.slider(
-    "Angular Span",
-    min_value=4.0,
-    max_value=float(TAU),
-    value=5.5,
-    step=0.1,
-)
+with st.sidebar:
+    span = linked_slider(
+        "Angular Span",
+        4.0,
+        float(TAU),
+        5.5,
+        0.1,
+        key="angular_span",
+        fmt="%.3f",
+    )
 
 if reverse_direction:
     span = -span
@@ -378,6 +564,133 @@ if reverse_direction:
 # The features stay in their original source order.
 X_plot = X_filtered
 plot_feature_cols = feature_cols
+
+# ------------------------------------------------------------
+# Rotate each circle individually
+# ------------------------------------------------------------
+# Each attribute's circle gets its own extra start angle on top of the
+# global rotation. Attributes that share a circle in collocated PCoC
+# (X2 and X3, ...) keep their own start angle on that shared circle.
+
+circle_rotation_keys = [
+    f"circle_rotation_{dataset_name}_{col}"
+    for col in feature_cols
+]
+
+
+def reset_circle_rotations(keys):
+    for key in keys:
+        set_linked(key, 0.0)
+
+
+def sync_highlight_from_align():
+    # Choosing the case to straighten also selects it as the highlighted record.
+    st.session_state["highlight_row_id"] = st.session_state["align_case_id"]
+
+
+filtered_ids = filtered_df["id"].astype(int).tolist()
+
+aligned_record_id = None
+
+with st.sidebar.expander(
+    "Rotate each circle individually",
+    expanded=False,
+):
+    st.caption(
+        "Extra rotation for each attribute's circle, added to "
+        "'Rotate coordinates'. Green dots mark where each scale starts."
+    )
+
+    auto_align = st.checkbox(
+        "Automatically make one case a straight line",
+        value=False,
+        key="auto_align",
+        help=(
+            "Moves every circle's slider so that all values of the chosen "
+            "case sit on one ray from the center. The chosen case is also "
+            "the highlighted record. Turn it off to keep those values and "
+            "adjust them by hand."
+        ),
+    )
+
+    if auto_align:
+        # The straight-line case and the highlighted record are one and the
+        # same: start from the current highlighted record.
+        current_id = st.session_state.get(
+            "highlight_row_id",
+            filtered_ids[0],
+        )
+
+        if current_id not in filtered_ids:
+            current_id = filtered_ids[0]
+
+        st.session_state["align_case_id"] = current_id
+
+        aligned_record_id = st.selectbox(
+            "Case to make straight (also highlighted)",
+            filtered_ids,
+            key="align_case_id",
+            on_change=sync_highlight_from_align,
+        )
+
+        # Move the sliders to the rotations that make this case straight.
+        target_degrees = np.rad2deg(
+            straight_line_offsets(
+                X_plot[filtered_ids.index(aligned_record_id)],
+                span,
+            )
+        )
+
+        for key, value in zip(
+            circle_rotation_keys,
+            target_degrees,
+        ):
+            set_linked(key, float(value))
+
+        st.caption(
+            "The sliders below follow this case. Turn the option off to "
+            "keep their values and edit them."
+        )
+
+    circle_offsets_deg = []
+
+    for index, col in enumerate(feature_cols):
+        circle_offsets_deg.append(
+            linked_slider(
+                f"X{index + 1}: {pretty_names[col]}",
+                0,
+                360,
+                0,
+                5,
+                key=circle_rotation_keys[index],
+                fmt="%.2f",
+                disabled=auto_align,
+            )
+        )
+
+    st.button(
+        "Reset circle rotations",
+        on_click=reset_circle_rotations,
+        args=(circle_rotation_keys,),
+        disabled=auto_align,
+    )
+
+circle_offsets = np.deg2rad(
+    np.array(circle_offsets_deg, dtype=float)
+)
+
+# One start angle per attribute (global rotation + that circle's own rotation).
+attribute_starts = start_angle + circle_offsets
+
+circles_rotated_individually = any(
+    offset != 0
+    for offset in circle_offsets_deg
+)
+
+marker_labels = [
+    f"X{index + 1}"
+    for index in range(len(feature_cols))
+]
 
 # ============================================================
 # CLASS COLORS
@@ -430,6 +743,7 @@ enable_highlight = st.sidebar.checkbox(
 selected_id = st.sidebar.selectbox(
     "Highlight Row ID",
     filtered_df["id"].astype(int).tolist(),
+    key="highlight_row_id",
 )
 
 highlight_matches = np.flatnonzero(
@@ -510,7 +824,7 @@ def make_coc_axis(ax):
         X_plot,
         radii,
         span,
-        start=start_angle,
+        start=attribute_starts,
     )
 
     labels = [
@@ -527,19 +841,28 @@ def make_coc_axis(ax):
         ),
     )
 
-    draw_direction_indicator(
-        ax,
-        radii,
-        start_angle,
-        span,
-    )
+    if circles_rotated_individually:
+        draw_circle_markers(
+            ax,
+            radii,
+            attribute_starts,
+            span,
+            labels=marker_labels,
+        )
+    else:
+        draw_direction_indicator(
+            ax,
+            radii,
+            start_angle,
+            span,
+        )
 
     draw_cases(
         ax,
         points,
         y_filtered,
         class_names,
-        highlight=highlight_arg,
+        highlight=None,
         class_colors=custom_colors,
         highlight_color=highlight_color,
     )
@@ -550,6 +873,8 @@ def make_coc_axis(ax):
         f"{number_of_features - 1} segments • "
         f"{len(set(radii))} circles per case"
     )
+
+    return points
 
 # ============================================================
 # PCOC
@@ -567,7 +892,7 @@ def make_pcoc_axis(ax):
         X_plot,
         radii,
         span,
-        start=start_angle,
+        start=attribute_starts,
     )
 
     labels = [
@@ -584,19 +909,28 @@ def make_pcoc_axis(ax):
         ),
     )
 
-    draw_direction_indicator(
-        ax,
-        radii,
-        start_angle,
-        span,
-    )
+    if circles_rotated_individually:
+        draw_circle_markers(
+            ax,
+            radii,
+            attribute_starts,
+            span,
+            labels=marker_labels,
+        )
+    else:
+        draw_direction_indicator(
+            ax,
+            radii,
+            start_angle,
+            span,
+        )
 
     draw_cases(
         ax,
         points,
         y_filtered,
         class_names,
-        highlight=highlight_arg,
+        highlight=None,
         arrows=True,
         class_colors=custom_colors,
         highlight_color=highlight_color,
@@ -611,94 +945,314 @@ def make_pcoc_axis(ax):
         f"{len(set(radii))} circles per case"
     )
 
+    return points
+
+# ============================================================
+# THIRD LEVEL: ONE POINT PER CASE
+# ============================================================
+
+def make_single_axis(ax):
+    """Pair the PCoC points again (Algorithm 1 on their x, y positions)
+    until one point per case is left."""
+    number_of_features = X_plot.shape[1]
+
+    radii = attribute_radii(
+        number_of_features,
+        collocate=collocate,
+    )
+
+    pcoc_pts, _ = pcoc_points(
+        X_plot,
+        radii,
+        span,
+        start=attribute_starts,
+    )
+
+    levels = pcoc_levels(pcoc_pts)
+
+    final_points = levels[-1][:, 0]
+
+    pairings = len(levels) - 1
+
+    draw_single_points(
+        ax,
+        final_points,
+        y_filtered,
+        class_names,
+        sorted(set(radii)),
+        previous=levels[-2] if pairings >= 1 else None,
+        highlight=None,
+        class_colors=custom_colors,
+        highlight_color=highlight_color,
+    )
+
+    ax.set_title(
+        "Third level: one point per case\n"
+        f"{number_of_features} values → 1 point "
+        f"({pairings} extra pairing step{'s' if pairings != 1 else ''})"
+    )
+
+    return (
+        final_points,
+        levels[-2] if pairings >= 1 else None,
+    )
+
 # ============================================================
 # DRAW
 # ============================================================
 
-with left_column:
+def build_picture():
+    """Draw the figure WITHOUT a highlight and measure where every record's
+    line ended up in the image, so the browser can make the lines clickable."""
+    panels = []  # (axis, kind, points (N, m, 2), previous level or None)
+
+    def add_coc(axis):
+        panels.append((axis, "lines", make_coc_axis(axis), None))
+
+    def add_pcoc(axis):
+        panels.append((axis, "lines", make_pcoc_axis(axis), None))
+
+    def add_single(axis):
+        final_points, previous = make_single_axis(axis)
+        panels.append((axis, "points", final_points[:, None, :], previous))
+
+    tight = False
+
     if display_mode == "Side-by-side":
-        fig, axes = plt.subplots(
-            1,
-            2,
-            figsize=(16, 8),
-        )
-
-        make_coc_axis(axes[0])
-        make_pcoc_axis(axes[1])
-
-        handles, labels = (
-            axes[1]
-            .get_legend_handles_labels()
-        )
-
-        if handles:
-            fig.legend(
-                handles,
-                labels,
-                loc="lower center",
-                ncol=min(
-                    len(class_names),
-                    4,
-                ),
-                frameon=False,
-            )
-
-        fig.tight_layout(
-            rect=(0, 0.06, 1, 1)
-        )
+        fig, axes = plt.subplots(1, 2, figsize=(16, 8))
+        add_coc(axes[0])
+        add_pcoc(axes[1])
+        legend_axis = axes[1]
+        tight = True
 
     elif display_mode == "CoC only":
-        fig, ax = plt.subplots(
-            figsize=(10, 10)
-        )
+        fig, ax = plt.subplots(figsize=(10, 10))
+        add_coc(ax)
+        legend_axis = ax
 
-        make_coc_axis(ax)
+    elif display_mode == "Single point (3rd level)":
+        fig, ax = plt.subplots(figsize=(10, 10))
+        add_single(ax)
+        legend_axis = ax
 
-        handles, labels = (
-            ax.get_legend_handles_labels()
-        )
-
-        if handles:
-            fig.legend(
-                handles,
-                labels,
-                loc="lower center",
-                ncol=min(
-                    len(class_names),
-                    4,
-                ),
-                frameon=False,
-            )
+    elif display_mode == "All three levels":
+        fig, axes = plt.subplots(1, 3, figsize=(24, 8.5))
+        add_coc(axes[0])
+        add_pcoc(axes[1])
+        add_single(axes[2])
+        legend_axis = axes[2]
+        tight = True
 
     else:
-        fig, ax = plt.subplots(
-            figsize=(10, 10)
+        fig, ax = plt.subplots(figsize=(10, 10))
+        add_pcoc(ax)
+        legend_axis = ax
+
+    handles, labels = legend_axis.get_legend_handles_labels()
+
+    if handles:
+        fig.legend(
+            handles,
+            labels,
+            loc="lower center",
+            ncol=min(len(class_names), 4),
+            frameon=False,
         )
 
-        make_pcoc_axis(ax)
+    if tight:
+        fig.tight_layout(rect=(0, 0.06, 1, 1))
 
-        handles, labels = (
-            ax.get_legend_handles_labels()
-        )
+    # Fix the resolution, draw once, then convert every point from data
+    # coordinates to pixel coordinates of the saved image.
+    fig.set_dpi(PICTURE_DPI)
+    fig.canvas.draw()
 
-        if handles:
-            fig.legend(
-                handles,
-                labels,
-                loc="lower center",
-                ncol=min(
-                    len(class_names),
-                    4,
-                ),
-                frameon=False,
-            )
+    # Save with a tight crop (so titles and the legend are never cut off) and
+    # remember where that crop starts, to convert points to image pixels.
+    pad_inches = 0.1
 
-    st.pyplot(
-        fig,
-        width="stretch",
+    crop = fig.get_tightbbox(
+        fig.canvas.get_renderer()
+    ).padded(pad_inches)
+
+    buffer = io.BytesIO()
+    fig.savefig(
+        buffer,
+        format="png",
+        dpi=PICTURE_DPI,
+        bbox_inches="tight",
+        pad_inches=pad_inches,
     )
 
+    image = Image.open(buffer).convert("RGB")
+    width_px, height_px = image.size
+
+    # 256 colors look the same here and make the file about 3x smaller.
+    small = io.BytesIO()
+    image.quantize(
+        colors=256,
+        method=Image.Quantize.MEDIANCUT,
+        dither=Image.Dither.NONE,
+    ).save(small, format="PNG", optimize=True)
+
+    def to_pixels(axis, points):
+        flat = points.reshape(-1, 2)
+        display = axis.transData.transform(flat)
+        display[:, 0] -= crop.x0 * PICTURE_DPI
+        display[:, 1] = height_px - (display[:, 1] - crop.y0 * PICTURE_DPI)
+        return display.reshape(points.shape)
+
+    pixel_paths = [
+        to_pixels(axis, points)
+        for axis, kind, points, previous in panels
+    ]
+
+    pixel_previous = [
+        None if previous is None else to_pixels(axis, previous)
+        for axis, kind, points, previous in panels
+    ]
+
     plt.close(fig)
+
+    record_ids = filtered_df["id"].astype(int).tolist()
+    record_labels = filtered_df[class_col].astype(str).tolist()
+
+    records = [
+        {
+            "id": record_ids[i],
+            "label": record_labels[i],
+            "paths": [
+                np.round(paths[i].ravel(), 1).tolist()
+                for paths in pixel_paths
+            ],
+            "prev": [
+                None
+                if previous is None
+                else np.round(previous[i].ravel(), 1).tolist()
+                for previous in pixel_previous
+            ],
+        }
+        for i in range(len(record_ids))
+    ]
+
+    return {
+        "image": "data:image/png;base64,"
+        + base64.b64encode(small.getvalue()).decode("ascii"),
+        "width": width_px,
+        "height": int(height_px),
+        "panels": [
+            {"kind": kind}
+            for axis, kind, points, previous in panels
+        ],
+        "records": records,
+    }
+
+
+def picture_signature():
+    """Everything that changes how the picture looks. The selected record, the
+    highlight and its color are NOT included: they never redraw the picture."""
+    digest = hashlib.sha1()
+
+    for part in (
+        dataset_name,
+        display_mode,
+        collocate,
+        float(span),
+        float(start_angle),
+        circles_rotated_individually,
+        tuple(custom_colors),
+        tuple(class_names),
+    ):
+        digest.update(repr(part).encode())
+
+    digest.update(filtered_positions.tobytes())
+    digest.update(
+        np.asarray(attribute_starts, dtype=float).tobytes()
+    )
+
+    return digest.hexdigest()
+
+
+def select_from_picture():
+    """A line was clicked in the picture: make it the selected record."""
+    value = st.session_state.get("picture")
+
+    if value and "id" in value:
+        st.session_state["highlight_row_id"] = int(value["id"])
+
+
+with left_column:
+    signature = picture_signature()
+
+    cached = st.session_state.get("picture_cache")
+
+    if cached is not None and cached[0] == signature:
+        picture = cached[1]
+    else:
+        picture = build_picture()
+        st.session_state["picture_cache"] = (signature, picture)
+
+        if os.environ.get("PCOC_DEBUG"):
+            print("PICTURE REDRAWN", flush=True)
+
+    pcoc_picture(
+        image=picture["image"],
+        width=picture["width"],
+        height=picture["height"],
+        dpi=PICTURE_DPI,
+        panels=picture["panels"],
+        records=picture["records"],
+        signature=signature,
+        selected_id=int(selected_id),
+        highlight=bool(enable_highlight),
+        highlight_color=highlight_color,
+        key="picture",
+        default=None,
+        on_change=select_from_picture,
+    )
+
+    st.caption(
+        "Click any line (or point) in the picture to select that record."
+    )
+
+    if display_mode in (
+        "Single point (3rd level)",
+        "All three levels",
+    ):
+        st.info(
+            "Third level: the two PCoC points of each case are paired again "
+            "with Algorithm 1, using their x, y positions as vectors (each "
+            "point's distance from the center is its radius). This is not "
+            "lossless: a case with several values ends up as one point with "
+            "only 2 coordinates, so different cases can land on the same "
+            "point. The faint dotted circles are for orientation only. "
+            "For the highlighted case, the white dots and gold line are its "
+            "points from the level before."
+        )
+
+    if aligned_record_id is not None:
+        st.success(
+            f"Record {aligned_record_id} is a straight line: all of its "
+            "values sit on one ray from the center in CoC, and the same "
+            "rotations keep it on one line in PCoC (its A and B points lie "
+            "on one line through the center, the special case where F is "
+            "placed 90° from that line). Other records show how they differ "
+            "from it."
+        )
+
+        if dimension_count % 2:
+            st.warning(
+                "This dataset has an odd number of attributes. The last, "
+                "unpaired attribute is drawn as an ordinary point in PCoC, "
+                "so the PCoC line is not straight there."
+            )
+
+    if circles_rotated_individually:
+        st.caption(
+            "Circles are rotated individually. Green dot = value 0 (start) of "
+            "that attribute's scale, red X = its end, arrow = direction in which "
+            "values increase."
+        )
 
 # ============================================================
 # COMPLEXITY COMPARISON
@@ -740,7 +1294,9 @@ st.write(
     f"CoC uses **{coc_points_count} points and "
     f"{coc_segments_count} segments per record**. "
     f"PCoC uses **{pcoc_points_count} points and "
-    f"{pcoc_segments_count} segments per record**."
+    f"{pcoc_segments_count} segments per record**. "
+    "Pairing the PCoC points again (third level) leaves **1 point and "
+    "0 segments per record**, but that step is not lossless."
 )
 
 st.info(
